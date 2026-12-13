@@ -2505,7 +2505,39 @@ pub fn rustdesk_interval(i: Interval) -> ThrottledInterval {
     ThrottledInterval::new(i)
 }
 
+/// Server settings compiled in from `RENDEZVOUS_SERVER`, `RELAY_SERVER`, `API_SERVER` and
+/// `RS_PUB_KEY`, so a build can carry a server without the repository holding its address.
+/// They fill in an option the user has not set, and a variable left unset at build time leaves
+/// the upstream value: a build without them presets nothing.
+pub fn load_compiled_server_settings() {
+    insert_server_defaults(
+        &mut config::DEFAULT_SETTINGS.write().unwrap(),
+        [
+            (
+                keys::OPTION_CUSTOM_RENDEZVOUS_SERVER,
+                option_env!("RENDEZVOUS_SERVER"),
+            ),
+            (keys::OPTION_RELAY_SERVER, option_env!("RELAY_SERVER")),
+            (keys::OPTION_API_SERVER, option_env!("API_SERVER")),
+            (keys::OPTION_KEY, option_env!("RS_PUB_KEY")),
+        ],
+    );
+}
+
+fn insert_server_defaults<'a>(
+    defaults: &mut HashMap<String, String>,
+    settings: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+) {
+    for (k, v) in settings.into_iter().flatten() {
+        let v = v.trim();
+        if !v.is_empty() {
+            defaults.entry(k.to_owned()).or_insert_with(|| v.to_owned());
+        }
+    }
+}
+
 pub fn load_custom_client() {
+    load_compiled_server_settings();
     #[cfg(debug_assertions)]
     if let Ok(data) = std::fs::read_to_string("./custom.txt") {
         read_custom_client(data.trim());
@@ -3644,5 +3676,29 @@ mod tests {
         // `decode_id_pk` is the same blob minus the fingerprint, so the field is invisible to
         // non-WebRTC handshakes.
         assert_eq!(decode_id_pk(&signed, &pk).unwrap(), (id, their_pk));
+    }
+
+    #[test]
+    fn compiled_server_settings_fill_only_unset_options() {
+        let mut defaults = HashMap::from([("key".to_owned(), "kept".to_owned())]);
+        insert_server_defaults(
+            &mut defaults,
+            [
+                ("key", Some(" replaced ")),
+                ("api-server", Some(" https://api.example.com ")),
+                ("relay-server", None),
+                ("custom-rendezvous-server", Some("  ")),
+            ],
+        );
+        assert_eq!(
+            defaults,
+            HashMap::from([
+                ("key".to_owned(), "kept".to_owned()),
+                (
+                    "api-server".to_owned(),
+                    "https://api.example.com".to_owned(),
+                ),
+            ])
+        );
     }
 }
