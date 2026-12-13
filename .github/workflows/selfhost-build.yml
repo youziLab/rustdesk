@@ -1,0 +1,27 @@
+name: Self-hosted client build
+
+# Builds the client on every push to the branches below and publishes the installers to the
+# `selfhost-latest` prerelease. flutter-build.yml on this branch builds only the platforms this
+# client ships: Windows x64, Android, macOS (Intel and Apple silicon) and Linux x64.
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - master
+      - feature/selfhost-client
+
+# A newer push replaces the build of the one before it.
+concurrency:
+  group: selfhost-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    uses: ./.github/workflows/flutter-build.yml
+    # Writing the release is all the token needs here.
+    permissions:
+      contents: write
+    secrets: inherit
+    with:
+      upload-artifact: true
+      upload-tag: selfhost-latest
