@@ -2528,9 +2528,8 @@ fn insert_server_defaults<'a>(
     defaults: &mut HashMap<String, String>,
     settings: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
 ) {
-    for (k, v) in settings.into_iter().flatten() {
-        let v = v.trim();
-        if !v.is_empty() {
+    for (k, v) in settings {
+        if let Some(v) = v.map(str::trim).filter(|v| !v.is_empty()) {
             defaults.entry(k.to_owned()).or_insert_with(|| v.to_owned());
         }
     }
