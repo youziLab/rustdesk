@@ -1504,7 +1504,7 @@ async fn tcp_proxy_request(
     timeout(overall_timeout, async {
         let mut conn = socket_client::connect_tcp(&*tcp_addr, CONNECT_TIMEOUT).await?;
         let key = crate::get_key(true).await;
-        secure_tcp_silent(&mut conn, &key).await?;
+        secure_tcp(&mut conn, &key).await?;
 
         let mut req = HttpProxyRequest::new();
         req.method = method.to_uppercase();
@@ -2298,20 +2298,19 @@ pub fn check_process(arg: &str, mut same_uid: bool) -> bool {
     false
 }
 
-async fn secure_tcp_impl(conn: &mut Stream, key: &str, log_on_success: bool) -> ResultType<()> {
-    // Skip additional encryption when using WebSocket connections (wss://)
-    // as WebSocket Secure (wss://) already provides transport layer encryption.
-    // This doesn't affect the end-to-end encryption between clients,
-    // it only avoids redundant encryption between client and server.
-    if use_ws() {
-        return Ok(());
-    }
-    key_exchange(conn, key, log_on_success).await.map(|_| ())
+/// Never opens the server key exchange, so the stream stays unencrypted: only Server Pro
+/// implements the exchange, and the open-source `hbbs` sends nothing until the client speaks.
+/// A client holding an account token used to wait out `READ_TIMEOUT` for it and fail every
+/// connection with `Failed to secure tcp: deadline has elapsed`. Sessions between peers are
+/// still secured by `Client::secure_connection`; only the requests to the rendezvous server, an
+/// account token among them, go out as they are.
+pub async fn secure_tcp(_conn: &mut Stream, _key: &str) -> ResultType<()> {
+    Ok(())
 }
 
 /// The server's key exchange on `conn`. `Ok(true)` once the stream is encrypted. `Ok(false)`
-/// when the server sent something else first, nothing parseable, or closed: `secure_tcp`
-/// tolerates that for servers from before the exchange, `secure_tcp_required` does not.
+/// when the server sent something else first, nothing parseable, or closed, which
+/// `secure_tcp_required` refuses.
 async fn key_exchange(conn: &mut Stream, key: &str, log_on_success: bool) -> ResultType<bool> {
     let rs_pk = get_rs_pk(key);
     let Some(rs_pk) = rs_pk else {
@@ -2381,19 +2380,10 @@ async fn key_exchange(conn: &mut Stream, key: &str, log_on_success: bool) -> Res
     Ok(false)
 }
 
-pub async fn secure_tcp(conn: &mut Stream, key: &str) -> ResultType<()> {
-    secure_tcp_impl(conn, key, true).await
-}
-
-async fn secure_tcp_silent(conn: &mut Stream, key: &str) -> ResultType<()> {
-    secure_tcp_impl(conn, key, false).await
-}
-
-/// Like [`secure_tcp`], but returns only once the server's key exchange has actually encrypted
-/// the stream; a server that answers with anything else, or with nothing, is an error, so the
-/// caller can withhold what it was about to send instead of sending it in the clear.
-/// `secure_tcp` keeps tolerating such a server, which the paths from before the exchange depend
-/// on. WebSocket is treated as `secure_tcp` treats it, as a transport that is encrypted already.
+/// Returns only once the server's key exchange has actually encrypted the stream; a server that
+/// answers with anything else, or with nothing, is an error, so the caller can withhold what it
+/// was about to send instead of sending it in the clear. WebSocket needs no exchange: it is a
+/// transport that is encrypted already.
 pub async fn secure_tcp_required(conn: &mut Stream, key: &str) -> ResultType<()> {
     if use_ws() {
         return Ok(());
@@ -3434,7 +3424,7 @@ mod tests {
         let mut conn = connect(&host).await;
         assert!(secure_tcp_required(&mut conn, &key).await.is_err());
         assert!(!conn.is_secured());
-        // The legacy call tolerates the same server, and the stream stays in the clear.
+        // `secure_tcp` leaves the same server's stream in the clear.
         let host = rendezvous_stub(serve).await;
         let mut conn = connect(&host).await;
         secure_tcp(&mut conn, &key).await.unwrap();
@@ -3442,82 +3432,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_secure_tcp_does_not_wait_for_a_server_without_the_exchange() {
+        let (key, _) = server_key();
+        // The open-source hbbs sends nothing until the client's first message.
+        let host = rendezvous_stub(|_| async move { sleep(Duration::from_secs(2)).await }).await;
+        let mut conn = connect(&host).await;
+        hbb_common::tokio::time::timeout(Duration::from_secs(1), secure_tcp(&mut conn, &key))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!conn.is_secured());
+    }
+
+    #[tokio::test]
     async fn test_secure_tcp_legacy_and_signed_servers_exchange_application_data() {
         for (advertised, signed) in [(0, false), (1, true), (3, true)] {
-            for required in [false, true] {
-                let (key, sk) = server_key();
-                let host = rendezvous_stub(move |mut s| async move {
-                    let (mut eph_pk, eph_sk) = box_::gen_keypair();
-                    let mut msg = RendezvousMessage::new();
-                    let ex = if signed {
-                        eph_pk.0[31] |= 0x80;
-                        signed_key_exchange(&eph_pk, &sk, advertised)
-                    } else {
-                        KeyExchange {
-                            keys: vec![sign::sign(&eph_pk.0, &sk).into()],
-                            ..Default::default()
-                        }
-                    };
-                    msg.set_key_exchange(ex);
-                    s.send(&msg).await.unwrap();
-                    let reply = s.next_timeout(3000).await.unwrap().unwrap();
-                    let reply = RendezvousMessage::parse_from_bytes(&reply).unwrap();
-                    let Some(rendezvous_message::Union::KeyExchange(ex)) = reply.union else {
-                        panic!("expected the client's key exchange");
-                    };
-                    assert_eq!(ex.keys.len(), 2);
-                    assert_eq!(ex.version, hbb_common::tcp::kx_version_for(advertised));
-                    let shared =
-                        hbb_common::tcp::Encrypt::decode(&ex.keys[1], &ex.keys[0], &eph_sk)
-                            .unwrap();
-                    if ex.version >= 1 {
-                        s.set_key_split(
-                            shared,
-                            false,
-                            &hbb_common::tcp::KxTranscript {
-                                initiator_pk: &ex.keys[0],
-                                responder_pk: &eph_pk.0,
-                                advertised,
-                                picked: ex.version,
-                            },
-                        )
-                        .unwrap();
-                    } else {
-                        s.set_key(shared);
-                    }
-                    let request = s.next_timeout(3000).await.unwrap().unwrap();
-                    let request = RendezvousMessage::parse_from_bytes(&request).unwrap();
-                    let Some(rendezvous_message::Union::TestNatRequest(nat)) = request.union else {
-                        panic!("expected the client's nat request");
-                    };
-                    let mut msg = RendezvousMessage::new();
-                    msg.set_test_nat_response(TestNatResponse {
-                        port: nat.serial,
-                        ..Default::default()
-                    });
-                    s.send(&msg).await.unwrap();
-                })
-                .await;
-                let mut conn = connect(&host).await;
-                if required {
-                    secure_tcp_required(&mut conn, &key).await.unwrap();
-                } else {
-                    secure_tcp(&mut conn, &key).await.unwrap();
-                }
-                assert!(conn.is_secured());
+            let (key, sk) = server_key();
+            let host = rendezvous_stub(move |mut s| async move {
+                let (mut eph_pk, eph_sk) = box_::gen_keypair();
                 let mut msg = RendezvousMessage::new();
-                msg.set_test_nat_request(TestNatRequest {
-                    serial: 7,
+                let ex = if signed {
+                    eph_pk.0[31] |= 0x80;
+                    signed_key_exchange(&eph_pk, &sk, advertised)
+                } else {
+                    KeyExchange {
+                        keys: vec![sign::sign(&eph_pk.0, &sk).into()],
+                        ..Default::default()
+                    }
+                };
+                msg.set_key_exchange(ex);
+                s.send(&msg).await.unwrap();
+                let reply = s.next_timeout(3000).await.unwrap().unwrap();
+                let reply = RendezvousMessage::parse_from_bytes(&reply).unwrap();
+                let Some(rendezvous_message::Union::KeyExchange(ex)) = reply.union else {
+                    panic!("expected the client's key exchange");
+                };
+                assert_eq!(ex.keys.len(), 2);
+                assert_eq!(ex.version, hbb_common::tcp::kx_version_for(advertised));
+                let shared =
+                    hbb_common::tcp::Encrypt::decode(&ex.keys[1], &ex.keys[0], &eph_sk).unwrap();
+                if ex.version >= 1 {
+                    s.set_key_split(
+                        shared,
+                        false,
+                        &hbb_common::tcp::KxTranscript {
+                            initiator_pk: &ex.keys[0],
+                            responder_pk: &eph_pk.0,
+                            advertised,
+                            picked: ex.version,
+                        },
+                    )
+                    .unwrap();
+                } else {
+                    s.set_key(shared);
+                }
+                let request = s.next_timeout(3000).await.unwrap().unwrap();
+                let request = RendezvousMessage::parse_from_bytes(&request).unwrap();
+                let Some(rendezvous_message::Union::TestNatRequest(nat)) = request.union else {
+                    panic!("expected the client's nat request");
+                };
+                let mut msg = RendezvousMessage::new();
+                msg.set_test_nat_response(TestNatResponse {
+                    port: nat.serial,
                     ..Default::default()
                 });
-                conn.send(&msg).await.unwrap();
-                let reply = conn.next_timeout(3000).await.unwrap().unwrap();
-                let reply = RendezvousMessage::parse_from_bytes(&reply).unwrap();
-                let Some(rendezvous_message::Union::TestNatResponse(nat)) = reply.union else {
-                    panic!("expected the server's nat response");
-                };
-                assert_eq!(nat.port, 7);
-            }
+                s.send(&msg).await.unwrap();
+            })
+            .await;
+            let mut conn = connect(&host).await;
+            secure_tcp_required(&mut conn, &key).await.unwrap();
+            assert!(conn.is_secured());
+            let mut msg = RendezvousMessage::new();
+            msg.set_test_nat_request(TestNatRequest {
+                serial: 7,
+                ..Default::default()
+            });
+            conn.send(&msg).await.unwrap();
+            let reply = conn.next_timeout(3000).await.unwrap().unwrap();
+            let reply = RendezvousMessage::parse_from_bytes(&reply).unwrap();
+            let Some(rendezvous_message::Union::TestNatResponse(nat)) = reply.union else {
+                panic!("expected the server's nat response");
+            };
+            assert_eq!(nat.port, 7);
         }
     }
 
@@ -3595,26 +3591,20 @@ mod tests {
                 }
                 _ => unreachable!(),
             }
-            for required in [false, true] {
-                let mut msg = RendezvousMessage::new();
-                msg.set_key_exchange(ex.clone());
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                let host = rendezvous_stub(move |mut s| async move {
-                    s.send(&msg).await.unwrap();
-                    tx.send(s.next_timeout(3000).await.is_none()).unwrap();
-                })
-                .await;
-                let mut conn = connect(&host).await;
-                let result = if required {
-                    secure_tcp_required(&mut conn, &key).await
-                } else {
-                    secure_tcp(&mut conn, &key).await
-                };
-                assert!(result.is_err(), "accepted {case}, required={required}");
-                assert!(!conn.is_secured());
-                drop(conn);
-                assert!(rx.await.unwrap(), "replied to {case}, required={required}");
-            }
+            let mut msg = RendezvousMessage::new();
+            msg.set_key_exchange(ex.clone());
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let host = rendezvous_stub(move |mut s| async move {
+                s.send(&msg).await.unwrap();
+                tx.send(s.next_timeout(3000).await.is_none()).unwrap();
+            })
+            .await;
+            let mut conn = connect(&host).await;
+            let result = secure_tcp_required(&mut conn, &key).await;
+            assert!(result.is_err(), "accepted {case}");
+            assert!(!conn.is_secured());
+            drop(conn);
+            assert!(rx.await.unwrap(), "replied to {case}");
         }
     }
 
