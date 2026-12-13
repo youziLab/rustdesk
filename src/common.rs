@@ -3465,8 +3465,13 @@ mod tests {
     #[tokio::test]
     async fn test_secure_tcp_does_not_wait_for_a_server_without_the_exchange() {
         let (key, _) = server_key();
-        // The open-source hbbs sends nothing until the client's first message.
-        let host = rendezvous_stub(|_| async move { sleep(Duration::from_secs(2)).await }).await;
+        // The open-source hbbs sends nothing until the client's first message, so the server
+        // holds the connection open and says nothing.
+        let host = rendezvous_stub(|s: hbb_common::tcp::FramedStream| async move {
+            sleep(Duration::from_secs(2)).await;
+            drop(s);
+        })
+        .await;
         let mut conn = connect(&host).await;
         hbb_common::tokio::time::timeout(Duration::from_secs(1), secure_tcp(&mut conn, &key))
             .await
