@@ -1842,7 +1842,10 @@ jobs:
   build-rustdesk-android-universal:
     needs: [build-rustdesk-android]
     name: build rustdesk android universal apk
-    if: ${{ inputs.upload-artifact }}
+    # Off until upstream's job builds again: its Flutter build for all three ABIs has failed in
+    # under a minute since 2026-12-13, in upstream's own nightlies too, while the per-ABI jobs
+    # above still pass. Drop this line once upstream's universal job is green.
+    if: false
     runs-on: ubuntu-24.04
     env:
       reltype: release
